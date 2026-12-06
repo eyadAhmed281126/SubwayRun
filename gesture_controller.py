@@ -1,7 +1,6 @@
 import time
 
 # CONSTANTS
-# NOSE = 0
 LEFT_SHOULDER = 11
 RIGHT_SHOULDER = 12
 LEFT_HIP = 23
@@ -11,29 +10,32 @@ RIGHT_HIP = 24
 class GestureController:
 
     def __init__(self):
-        self.min_visibility = 0.7      # the least visibility we accept
+        # ---------------- Visibility / calibration ----------------
+        self.min_visibility = 0.5
         self.baseline = None
-        self.calibration_frames = 60   # 60 correct features ready to be used
-        self.calibration_samples = []  # collected features
-        self.is_calibrated = False     # if we finished
-        self.is_calibrating = False    # if we are calibrating currently
-
-        # Calibration stability: if the person moves during calibration
-        # (std of shoulder position above this), the samples are thrown away
-        # and calibration restarts automatically.
+        self.calibration_frames = 60
+        self.calibration_samples = []
+        self.is_calibrated = False
+        self.is_calibrating = False
         self.calibration_max_std = 0.015
-        self.calibration_restarts = 0  # how many times it restarted (for UI/debug)
-        self.min_torso_height = 0.05   # sanity check for calibration
-        # All thresholds are RATIOS of the baseline torso_height
-        # (so they don't depend on the distance from the camera).
-        
-        self.jump_threshold = -0.25    # shoulder goes UP (y decreases)
-        self.slide_threshold = 0.25    # shoulder goes DOWN (y increases)
-        self.left_threshold = -0.25
-        self.right_threshold = 0.25
+        self.calibration_restarts = 0
+        self.min_torso_height = 0.05
 
-        self.jump_cooldown = 0.6       # seconds between two jumps
+        # ---------------- Thresholds (ratios of torso height) ----------------
+        self.jump_threshold = -0.12
+        self.jump_velocity = -0.8
+        self.slide_threshold = 0.15
+        self.side_threshold = 0.15
+        self.side_reset = 0.07
+        self.lane_armed = True
+
+        self.jump_cooldown = 0.6
         self.last_jump_time = 0.0
+
+        # ---------------- Smoothing ----------------
+        self.smooth_alpha = 0.5
+        self._smooth = None
+        self._prev = None
 
     # ------------------------------------------------------------------
     # Landmarks helpers
@@ -41,7 +43,7 @@ class GestureController:
     def is_landmark_visible(self, landmark):
         return landmark["visibility"] >= self.min_visibility
 
-    def _center(self, landmarks, left_idx, right_idx): #To calculate the center in general
+    def _center(self, landmarks, left_idx, right_idx):
         if landmarks is None:
             return None
 
@@ -60,10 +62,6 @@ class GestureController:
         return self._center(landmarks, LEFT_HIP, RIGHT_HIP)
 
     def extract_features(self, landmarks, require_hip=True):
-
-        #require_hip = True  -> used in calibration (we need the full torso).
-        #require_hip = False -> used at runtime (shoulders are enough).
-
         if landmarks is None:
             return None
 
@@ -86,12 +84,15 @@ class GestureController:
     # ------------------------------------------------------------------
     # Calibration
     # ------------------------------------------------------------------
-    def start_calibration(self):  # reset everything to start fresh with a new person
+    def start_calibration(self):
         self.baseline = None
         self.calibration_samples = []
         self.calibration_restarts = 0
         self.is_calibrated = False
-        self.is_calibrating = True  # we are ready to accept new samples
+        self.is_calibrating = True
+        self._smooth = None
+        self._prev = None
+        self.lane_armed = True
 
     @staticmethod
     def _std(values):
@@ -99,32 +100,23 @@ class GestureController:
         return (sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5
 
     def _is_stable(self, samples):
-        #True if the shoulders stayed (almost) still during calibration.
         xs = [s["shoulder_center"][0] for s in samples]
         ys = [s["shoulder_center"][1] for s in samples]
         return (
-            self._std(xs) < self.calibration_max_std #calculates Standard Deviation & make sure it is less than 0.015
+            self._std(xs) < self.calibration_max_std
             and self._std(ys) < self.calibration_max_std
         )
 
-    def _calculate_baseline(self):  # average of the collected features
+    def _calculate_baseline(self):
         samples = self.calibration_samples
         count = len(samples)
-
         baseline = {}
-
-        # EXAMPLE
-        # {
-        #   "shoulder_center": (0.41, 0.4033),
-        #   "hip_center": (0.46, 0.7033),
-        #   "torso_height": 0.30   <- not a tuple
-        # }
 
         for key in samples[0]:
             if isinstance(samples[0][key], tuple):
                 baseline[key] = (
-                    sum(s[key][0] for s in samples) / count,  # average x
-                    sum(s[key][1] for s in samples) / count,  # average y
+                    sum(s[key][0] for s in samples) / count,
+                    sum(s[key][1] for s in samples) / count,
                 )
             else:
                 baseline[key] = sum(s[key] for s in samples) / count
@@ -140,7 +132,6 @@ class GestureController:
         if features is None:
             return False
 
-        # ignore bad frames (e.g. person bending or tracking glitch)
         if features["torso_height"] < self.min_torso_height:
             return False
 
@@ -148,7 +139,6 @@ class GestureController:
 
         if len(self.calibration_samples) >= self.calibration_frames:
             if not self._is_stable(self.calibration_samples):
-                # person moved while calibrating -> throw away and try again
                 self.calibration_samples = []
                 self.calibration_restarts += 1
                 return False
@@ -160,12 +150,15 @@ class GestureController:
 
         return False
 
-    def reset_calibration(self):  # delete and stop
+    def reset_calibration(self):
         self.baseline = None
         self.calibration_samples = []
         self.calibration_restarts = 0
         self.is_calibrated = False
         self.is_calibrating = False
+        self._smooth = None
+        self._prev = None
+        self.lane_armed = True
 
     def get_calibration_progress(self):
         return len(self.calibration_samples), self.calibration_frames
@@ -174,18 +167,15 @@ class GestureController:
     # Movement
     # ------------------------------------------------------------------
     def get_movement(self, landmarks):
-        if not self.is_calibrated:  # no baseline -> nothing to compare with
+        if not self.is_calibrated:
             return None
 
         features = self.extract_features(landmarks, require_hip=False)
 
-        #visibility of the hip is not required to identify the movement.
-
         if features is None:
             return None
 
-        th = self.baseline["torso_height"]  # normalization factor
-        #the movement is unaffected by the person’s distance from the camera.
+        th = self.baseline["torso_height"]
         movement = {
             "shoulder_y": (features["shoulder_center"][1] - self.baseline["shoulder_center"][1]) / th,
             "shoulder_x": (features["shoulder_center"][0] - self.baseline["shoulder_center"][0]) / th,
@@ -193,7 +183,6 @@ class GestureController:
             "hip_x": None,
         }
 
-        # hip is optional (might be out of frame)
         if "hip_center" in features:
             movement["hip_y"] = (features["hip_center"][1] - self.baseline["hip_center"][1]) / th
             movement["hip_x"] = (features["hip_center"][0] - self.baseline["hip_center"][0]) / th
@@ -201,57 +190,53 @@ class GestureController:
         return movement
 
     # ------------------------------------------------------------------
-    # Detectors
-    # ------------------------------------------------------------------
-    def detect_jump(self, movement):
-        if movement is None:
-            return False
-
-        return movement["shoulder_y"] < self.jump_threshold
-
-    def detect_slide(self, movement):
-        if movement is None:
-            return False
-
-        return movement["shoulder_y"] > self.slide_threshold
-
-    def detect_left(self, movement):
-        if movement is None:
-            return False
-
-        return movement["shoulder_x"] < self.left_threshold
-
-    def detect_right(self, movement):
-        if movement is None:
-            return False
-
-        return movement["shoulder_x"] > self.right_threshold
-
-    # ------------------------------------------------------------------
     # Final action
     # ------------------------------------------------------------------
-    def get_action(self, landmarks):  # turn landmarks into actions
+    def get_action(self, landmarks):
         movement = self.get_movement(landmarks)
-
         if movement is None:
             return "NONE"
 
-        if self.detect_jump(movement):
-            now = time.monotonic() #Prevents repeated jump actions within the cooldown interval.
-            if now - self.last_jump_time >= self.jump_cooldown: 
+        now = time.monotonic()
+
+        # 1) smoothing
+        sx, sy = movement["shoulder_x"], movement["shoulder_y"]
+        if self._smooth is None:
+            self._smooth = (sx, sy)
+        else:
+            a = self.smooth_alpha
+            self._smooth = (a * sx + (1 - a) * self._smooth[0],
+                            a * sy + (1 - a) * self._smooth[1])
+        x, y = self._smooth
+
+        # 2) vertical velocity
+        vy = 0.0
+        if self._prev is not None:
+            dt = now - self._prev[1]
+            if dt > 0:
+                vy = (y - self._prev[0]) / dt
+        self._prev = (y, now)
+
+        # 3) JUMP (by distance or speed), highest priority
+        if y < self.jump_threshold or vy < self.jump_velocity:
+            if now - self.last_jump_time >= self.jump_cooldown:
                 self.last_jump_time = now
                 return "JUMP"
-            return "NONE"  # still in cooldown, don't fall through to other actions
+            return "NONE"
 
-        if self.detect_slide(movement):
+        # 4) LEFT / RIGHT with hysteresis (one action per lean)
+        if abs(x) < self.side_reset:
+            self.lane_armed = True
+        if self.lane_armed:
+            if x < -self.side_threshold:
+                self.lane_armed = False
+                return "LEFT"      # swap with RIGHT if the image is mirrored
+            if x > self.side_threshold:
+                self.lane_armed = False
+                return "RIGHT"
+
+        # 5) SLIDE only when there's no sideways lean
+        if y > self.slide_threshold and abs(x) < self.side_threshold:
             return "SLIDE"
-
-        # If the camera image is mirrored, verify whether LEFT and RIGHT
-        # actions need to be swapped to match the player's real-world movement.
-        if self.detect_left(movement):
-            return "LEFT"
-
-        if self.detect_right(movement):
-            return "RIGHT"
 
         return "NONE"

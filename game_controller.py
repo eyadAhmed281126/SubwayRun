@@ -15,7 +15,7 @@ class GameController:
         "SLIDE": "down",
     }
 
-    def __init__(self, press_duration=0.12, cooldown=0.20):
+    def __init__(self, press_duration=0.04, cooldown=0.15):
         self.press_duration = press_duration
         self.cooldown = cooldown
         self.last_action = None
