@@ -7,7 +7,7 @@ class CameraError(Exception):
 
 
 class Camera:
-    def __init__(self, index=0, width=640, height=480, mirror=True):
+    def __init__(self, index=0, width=400, height=280, mirror=True):
         self.index = index
         self.width = width
         self.height = height
